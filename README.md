@@ -2,7 +2,7 @@
 
 Local Rust 2024 core intended for independent **TechGodHQ/glotcap**. Existing
 **TechGodHQ/glotcap-web** is separate and unchanged. This is a tested library
-slice, not a runnable server/CLI or speech recognizer.
+slice with a synthetic MCP-over-HTTP host, not a speech recognizer.
 
 ## Implemented
 
@@ -11,8 +11,9 @@ slice, not a runnable server/CLI or speech recognizer.
 - `crates/glotcap-server`: bounded in-memory workers, one unary `tool` dispatch,
   native replay/live observers, cancellation, synthetic failure and shutdown.
 - `api/operations.yaml`, `hydra.yaml`, `generated/`: actual Hydra-generated
-  planned projections. They are **not compiled into or connected to this core**.
-  No build script silently regenerates them.
+  planned projections. The committed MCP manifest is served by the synthetic
+  HTTP host; the REST/SSE and CLI projections are **not compiled into or
+  connected to this core**. No build script silently regenerates them.
 
 Input is explicitly `pcm_s16le_16000_mono`. Audio chunks are nonempty aligned
 PCM16, at most 3200 decoded bytes, with base64 strings checked against 4268
@@ -78,9 +79,25 @@ With that checkout's built `hydra-codegen` binary, from this root:
 Do not cargo-format the standalone generated projections: Hydra owns their exact
 bytes. No local Hydra checkout is needed to build the two core crates.
 
+## MCP over HTTP
+
+`cargo run --locked -p glotcap-server --bin glotcap-http` serves the committed
+Hydra-generated MCP manifest at `POST /mcp` on `GLOTCAP_HTTP_BIND` (default
+`127.0.0.1:8944`); `GET /healthz` returns `ok`. The host owns one long-lived
+`AppState` and calls `AppState::shutdown()` after SIGTERM/Ctrl-C.
+
+The five tools are `start_session`, `append_audio`, `finish_session`,
+`cancel_session` and `read_events`, dispatched through the same `tool` function
+the library exposes. Requests must send `Content-Type: application/json`,
+`Accept: application/json, text/event-stream`, `MCP-Protocol-Version: 2026-07-28`
+and `Mcp-Method`; `tools/call` additionally sends `Mcp-Name`. Browser requests
+that present an `Origin` header are rejected; there is no CORS policy. Output
+remains **SYNTHETIC** (a sample counter), not speech recognition, and no auth or
+provider integration is implemented.
+
 ## Explicitly missing
 
-No HTTP listener/router/SSE binding, MCP HTTP/stdio host, generated CLI integration,
+No generated REST/SSE HTTP binding, MCP stdio host, generated CLI integration,
 shared-service CLI client, generated TypeScript integration or cross-surface
 parity verification. The interrupted empty CLI executable was removed rather than
 claimed as working. Native `subscribe` is not yet a subscription-returning branch

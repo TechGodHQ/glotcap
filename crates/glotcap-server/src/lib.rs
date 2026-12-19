@@ -14,6 +14,9 @@ use tokio::{
     task::JoinHandle,
 };
 
+/// Committed Hydra-generated MCP manifest; Hydra owns its exact bytes.
+pub const GENERATED_MCP_JSON: &str = include_str!("../../../generated/mcp.json");
+
 #[derive(Clone, Copy)]
 pub struct Config {
     pub queue: usize,
@@ -421,4 +424,33 @@ pub async fn tool(state: &AppState, operation: &str, args: Value) -> Result<Valu
         }
         _ => Err("unknown_operation"),
     }
+}
+
+/// Build the MCP-over-HTTP router without binding a listener.
+///
+/// The reusable `hydra-mcp-http` runtime is nested at `/mcp`; every tool call
+/// is dispatched through the one shared [`tool`] implementation. The committed
+/// generated manifest is parsed when the router is built.
+///
+/// # Errors
+///
+/// Returns a message when the committed manifest or the Origin policy cannot be
+/// represented by the runtime.
+pub fn mcp_http_router(state: AppState) -> Result<axum::Router, String> {
+    let tools: Value = serde_json::from_str(GENERATED_MCP_JSON)
+        .map_err(|error| format!("invalid generated MCP manifest: {error}"))?;
+    let config = hydra_mcp_http::ServerConfig::new(
+        "glotcap",
+        env!("CARGO_PKG_VERSION"),
+        tools,
+        hydra_mcp_http::OriginPolicy::RejectPresented,
+    );
+    let runtime = hydra_mcp_http::router(config, move |name, args| {
+        let state = state.clone();
+        async move { tool(&state, &name, args).await.map_err(str::to_owned) }
+    })
+    .map_err(|error| format!("mcp HTTP configuration error: {error}"))?;
+    Ok(axum::Router::new()
+        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .nest("/mcp", runtime))
 }
