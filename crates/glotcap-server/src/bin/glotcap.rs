@@ -90,6 +90,8 @@ async fn run_practice(state: &AppState, file: &str) -> Result<Value, String> {
         .as_str()
         .ok_or("start_session returned no session_id")?
         .to_string();
+    let mut after: u32 = 0;
+    let mut events: Vec<Value> = Vec::new();
     for (sequence, chunk) in (0_u32..).zip(audio.chunks(MAX_APPEND_BYTES)) {
         if !chunk.len().is_multiple_of(2) {
             return Err("audio is not aligned to PCM16 samples".to_string());
@@ -116,6 +118,10 @@ async fn run_practice(state: &AppState, file: &str) -> Result<Value, String> {
                 }
             }
         }
+        // The session retains only `Config::default().events` (128) events.
+        // Drain after every accepted chunk so the tracked cursor never falls
+        // behind that window on inputs longer than roughly 12.8 s.
+        read_page(state, &session_id, &mut after, &mut events).await?;
     }
     let finished = tool(state, "finish_session", json!({ "session_id": session_id }))
         .await
@@ -124,29 +130,12 @@ async fn run_practice(state: &AppState, file: &str) -> Result<Value, String> {
         .as_str()
         .unwrap_or("draining")
         .to_string();
-    let mut after: u32 = 0;
-    let mut events: Vec<Value> = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !is_terminal(&status) {
         if tokio::time::Instant::now() >= deadline {
             return Err("timed out waiting for the session to reach a terminal state".to_string());
         }
-        let page = tool(
-            state,
-            "read_events",
-            json!({ "session_id": session_id, "after": after }),
-        )
-        .await
-        .map_err(|error| format!("read_events failed: {error}"))?;
-        if let Some(list) = page["events"].as_array() {
-            for event in list {
-                if let Some(id) = event["event_id"].as_u64() {
-                    after = u32::try_from(id).map_err(|_| "event id overflow".to_string())?;
-                }
-                events.push(event.clone());
-            }
-        }
-        status = page["status"].as_str().unwrap_or("").to_string();
+        status = read_page(state, &session_id, &mut after, &mut events).await?;
         if !is_terminal(&status) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -163,6 +152,30 @@ async fn run_practice(state: &AppState, file: &str) -> Result<Value, String> {
         "transcript": transcript,
         "events": events,
     }))
+}
+
+async fn read_page(
+    state: &AppState,
+    session_id: &str,
+    after: &mut u32,
+    events: &mut Vec<Value>,
+) -> Result<String, String> {
+    let page = tool(
+        state,
+        "read_events",
+        json!({ "session_id": session_id, "after": *after }),
+    )
+    .await
+    .map_err(|error| format!("read_events failed: {error}"))?;
+    if let Some(list) = page["events"].as_array() {
+        for event in list {
+            if let Some(id) = event["event_id"].as_u64() {
+                *after = u32::try_from(id).map_err(|_| "event id overflow".to_string())?;
+            }
+            events.push(event.clone());
+        }
+    }
+    Ok(page["status"].as_str().unwrap_or("").to_string())
 }
 
 fn is_terminal(status: &str) -> bool {
