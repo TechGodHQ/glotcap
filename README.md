@@ -2,7 +2,7 @@
 
 Local Rust 2024 core intended for independent **TechGodHQ/glotcap**. Existing
 **TechGodHQ/glotcap-web** is separate and unchanged. This is a tested library
-slice with a synthetic MCP-over-HTTP host, not a speech recognizer.
+slice with a synthetic session CLI and MCP-over-HTTP host, not a speech recognizer.
 
 ## Implemented
 
@@ -11,9 +11,10 @@ slice with a synthetic MCP-over-HTTP host, not a speech recognizer.
 - `crates/glotcap-server`: bounded in-memory workers, one unary `tool` dispatch,
   native replay/live observers, cancellation, synthetic failure and shutdown.
 - `api/operations.yaml`, `hydra.yaml`, `generated/`: actual Hydra-generated
-  planned projections. The committed MCP manifest is served by the synthetic
-  HTTP host; the REST/SSE and CLI projections are **not compiled into or
-  connected to this core**. No build script silently regenerates them.
+  planned projections. `generated/cli.rs` is compiled into the `glotcap` binary
+  and the committed MCP manifest is served by the synthetic HTTP host; the
+  REST/SSE projections are **not compiled into or connected to this core**. No
+  build script silently regenerates them.
 
 Input is explicitly `pcm_s16le_16000_mono`. Audio chunks are nonempty aligned
 PCM16, at most 3200 decoded bytes, with base64 strings checked against 4268
@@ -70,12 +71,13 @@ milestone.
 
 - Exists today: the bounded synthetic session core (`pcm_s16le_16000_mono` ingest,
   sequencing and exact retries, bounded replay/event retention, transcript revisions,
-  explicit cancellation/failure, observers, verified shutdown) and the committed
-  Hydra-generated operation definitions and projections under `api/` and `generated/`.
+  explicit cancellation/failure, observers, verified shutdown), the committed
+  Hydra-generated operation definitions and projections under `api/` and `generated/`,
+  and a synthetic `glotcap` CLI that runs one practice session end to end.
 - Planned for this milestone: real speech-to-text, LLM and text-to-speech provider
-  seams; microphone capture; audio playback; a runnable CLI that runs one practice
-  session end to end; and Markdown + JSON transcript export for study-material
-  generation. Behavior rules remain as specified in [DOCTRINE.md](DOCTRINE.md).
+  seams; microphone capture; audio playback; and Markdown + JSON transcript export
+  for study-material generation. Behavior rules remain as specified in
+  [DOCTRINE.md](DOCTRINE.md).
 
 ## Verify
 
@@ -97,6 +99,25 @@ With that checkout's built `hydra-codegen` binary, from this root:
 Do not cargo-format the standalone generated projections: Hydra owns their exact
 bytes. No local Hydra checkout is needed to build the two core crates.
 
+## CLI (synthetic)
+
+`glotcap-server` builds a `glotcap` binary from the committed `generated/cli.rs`
+projection. Every command uses the one shared `glotcap_server::tool` dispatch on
+a single long-lived `AppState`, and the process calls `AppState::shutdown()`
+before exit:
+
+```sh
+cargo run -p glotcap-server --bin glotcap -- start-session --format pcm_s16le_16000_mono
+cargo run -p glotcap-server --bin glotcap -- practice crates/glotcap-server/tests/fixtures/practice.wav
+cargo run -p glotcap-server --bin glotcap -- practice -
+```
+
+The five generated unary commands are `start-session`, `append-audio`,
+`finish-session`, `cancel-session` and `read-events`. `practice` reads a 16 kHz
+mono PCM16 WAV file (or raw PCM on stdin with `-`), appends it in chunks,
+finishes the session and prints the final transcript and events. All output is
+labeled **SYNTHETIC**: the provider counts samples and does not recognize speech.
+
 ## MCP over HTTP
 
 `cargo run --locked -p glotcap-server --bin glotcap-http` serves the committed
@@ -115,11 +136,11 @@ provider integration is implemented.
 
 ## Explicitly missing
 
-No generated REST/SSE HTTP binding, MCP stdio host, generated CLI integration,
-shared-service CLI client, generated TypeScript integration or cross-surface
-parity verification. The interrupted empty CLI executable was removed rather than
-claimed as working. Native `subscribe` is not yet a subscription-returning branch
-of a unified transport dispatch; that is part of future surface integration.
+No generated REST/SSE HTTP binding, MCP stdio host, shared-service CLI client,
+generated TypeScript integration or cross-surface parity verification. The
+interrupted empty CLI executable was removed rather than claimed as working.
+Native `subscribe` is not yet a subscription-returning branch of a unified
+transport dispatch; that is part of future surface integration.
 
 No real provider adapter/trait, external cancellation/flush proof, provider callback
 bridge, auth/ownership/CORS/body-size transport policy, codecs, persistent storage,
