@@ -27,5 +27,11 @@
   metadata-driven. Buffered chunks are not continuous request streaming.
 - Test failure first for behavior changes; gate fmt, clippy with warnings denied,
   build and tests. Compile and exercise surfaces before calling them implemented.
-- Do not expand into codec/provider registries, orchestration, persistence, UI,
-  releases or external resources in this slice.
+- Current milestone scope is CLI practice parity. In scope: real speech-to-text,
+  LLM coach and text-to-speech providers, microphone capture, audio playback, a
+  runnable CLI that runs one practice session, and transcript export (Markdown and
+  JSON) for downstream LLM study-material generation.
+- Keep login, accounts, sync and any external/remote database out of scope for this
+  milestone; the service stays single-user and local.
+- No release, tag, deployment or credential change is authorized by this milestone;
+  those remain separate owner decisions.

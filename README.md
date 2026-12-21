@@ -58,6 +58,24 @@ The synthetic provider has normal, deliberately blocked, and failing modes;
 starts with **SYNTHETIC** and counts samples only. It does **not** infer words from
 audio, open a microphone, invoke a model, or bill a provider.
 
+## Current milestone: CLI practice parity
+
+The current milestone lets this Rust core supersede the Convex-based glotcap-web for
+daily practice: a user runs a coaching session from the command line, and it picks
+up and transcribes their speech, generates replies in the target language and plays
+them aloud, and exports the transcript so an LLM can analyze it and produce study
+materials. Login, accounts, sync and an external database are out of scope for this
+milestone.
+
+- Exists today: the bounded synthetic session core (`pcm_s16le_16000_mono` ingest,
+  sequencing and exact retries, bounded replay/event retention, transcript revisions,
+  explicit cancellation/failure, observers, verified shutdown) and the committed
+  Hydra-generated operation definitions and projections under `api/` and `generated/`.
+- Planned for this milestone: real speech-to-text, LLM and text-to-speech provider
+  seams; microphone capture; audio playback; a runnable CLI that runs one practice
+  session end to end; and Markdown + JSON transcript export for study-material
+  generation. Behavior rules remain as specified in [DOCTRINE.md](DOCTRINE.md).
+
 ## Verify
 
 ```sh
@@ -92,8 +110,7 @@ terminal retention TTL/eviction, UI or migration. No real network benchmark or
 continuous/duplex audio transport. A future provider requires explicit drain and
 teardown semantics; this synthetic sample counter is not such an implementation.
 
-This implementation remains local and unpublished: no push, release, billing or
-tickets were performed. The separate remote **TechGodHQ/glotcap** already exists,
-initialized with an MIT license; this local implementation has not been published
-to it.
+This implementation is published in the public **TechGodHQ/glotcap** repository
+(MIT) and Core CI runs on pull requests and main. No release, tag, billing or
+deployment is performed or implied.
 See [DOCTRINE.md](DOCTRINE.md) for scope and continuation constraints.
