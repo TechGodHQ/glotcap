@@ -193,6 +193,163 @@ fn max_seconds_boundaries_are_accepted() {
     }
 }
 
+#[test]
+fn practice_exports_web_compatible_markdown() {
+    let path =
+        std::env::temp_dir().join(format!("glotcap-practice-export-{}.md", std::process::id()));
+    let output = Command::new(env!("CARGO_BIN_EXE_glotcap"))
+        .args([
+            "practice",
+            &fixture("practice.wav"),
+            "--export",
+            path.to_str().expect("temp path is UTF-8"),
+        ])
+        .output()
+        .expect("failed to run glotcap practice with --export");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let markdown = std::fs::read_to_string(&path).expect("failed to read the Markdown export");
+    let _ = std::fs::remove_file(&path);
+
+    assert!(markdown.starts_with("# Transcript\n"), "{markdown}");
+    assert!(
+        markdown.contains("target language: synthetic"),
+        "{markdown}"
+    );
+    assert!(markdown.contains("started_at: "), "{markdown}");
+    assert!(markdown.contains("duration: "), "{markdown}");
+    for provider in ["stt", "llm", "tts"] {
+        assert!(
+            markdown.contains(&format!("{provider} provider: synthetic")),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains(&format!("{provider} model: synthetic")),
+            "{markdown}"
+        );
+    }
+    let entries: Vec<&str> = markdown
+        .lines()
+        .filter(|line| line.starts_with("- **"))
+        .collect();
+    assert_eq!(entries.len(), 1, "{markdown}");
+    assert!(entries[0].contains(" — You:** "), "{}", entries[0]);
+    assert!(
+        entries[0].contains("SYNTHETIC final samples="),
+        "{}",
+        entries[0]
+    );
+}
+
+#[test]
+fn practice_exports_json_with_declared_keys_and_finalized_segments() {
+    let path = std::env::temp_dir().join(format!(
+        "glotcap-practice-export-{}.json",
+        std::process::id()
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_glotcap"))
+        .args([
+            "practice",
+            &fixture("practice.wav"),
+            "--export",
+            path.to_str().expect("temp path is UTF-8"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("failed to run glotcap practice with a JSON export");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let raw = std::fs::read_to_string(&path).expect("failed to read the JSON export");
+    let _ = std::fs::remove_file(&path);
+    let value: serde_json::Value = serde_json::from_str(&raw).expect("export is valid JSON");
+
+    let session = &value["session"];
+    for key in [
+        "target_language",
+        "started_at",
+        "duration_ms",
+        "stt_provider",
+        "stt_model",
+        "llm_provider",
+        "llm_model",
+        "tts_provider",
+        "tts_model",
+    ] {
+        assert!(session.get(key).is_some(), "missing session.{key}: {raw}");
+    }
+    let events = value["events"].as_array().expect("events must be an array");
+    assert_eq!(events.len(), 1, "{raw}");
+    let event = &events[0];
+    assert!(event["at_ms"].is_u64(), "{raw}");
+    assert_eq!(event["speaker"], "user", "{raw}");
+    assert!(
+        event["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("SYNTHETIC final samples=")),
+        "{raw}"
+    );
+    assert_eq!(event["is_final"], true, "{raw}");
+}
+
+#[test]
+fn practice_export_to_a_missing_directory_exits_nonzero() {
+    let path = std::env::temp_dir().join(format!(
+        "glotcap-missing-export-{}/transcript.md",
+        std::process::id()
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_glotcap"))
+        .args([
+            "practice",
+            &fixture("practice.wav"),
+            "--export",
+            path.to_str().expect("temp path is UTF-8"),
+        ])
+        .output()
+        .expect("failed to run glotcap practice with a missing export directory");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("failed to write export"), "{stderr}");
+    assert!(stderr.contains("does not exist"), "{stderr}");
+}
+
+#[test]
+fn practice_rejects_format_without_export() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glotcap"))
+        .args(["practice", &fixture("practice.wav"), "--format", "json"])
+        .output()
+        .expect("failed to run glotcap practice with --format but no --export");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--format requires --export"), "{stderr}");
+}
+
+#[test]
+fn practice_stdout_is_unchanged_without_export() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glotcap"))
+        .args(["practice", &fixture("practice.wav")])
+        .output()
+        .expect("failed to run glotcap practice");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout).expect("practice stdout is still JSON");
+    for key in ["mode", "session_id", "status", "transcript", "events"] {
+        assert!(value.get(key).is_some(), "missing {key}: {stdout}");
+    }
+    assert!(!stdout.contains("# Transcript"), "{stdout}");
+}
+
 fn write_pcm16_wav(path: &std::path::Path, seconds: u32) {
     const SAMPLE_RATE: u32 = 16_000;
     let data_len = SAMPLE_RATE * seconds * 2;

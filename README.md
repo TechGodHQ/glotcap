@@ -73,11 +73,11 @@ milestone.
   sequencing and exact retries, bounded replay/event retention, transcript revisions,
   explicit cancellation/failure, observers, verified shutdown), the committed
   Hydra-generated operation definitions and projections under `api/` and `generated/`,
-  and a synthetic `glotcap` CLI that runs one practice session end to end.
+  a synthetic `glotcap` CLI that runs one practice session end to end, and
+  Markdown + JSON transcript export for study-material generation.
 - Planned for this milestone: real speech-to-text, LLM and text-to-speech provider
-  seams; microphone capture; audio playback; and Markdown + JSON transcript export
-  for study-material generation. Behavior rules remain as specified in
-  [DOCTRINE.md](DOCTRINE.md).
+  seams; microphone capture; and audio playback. Behavior rules remain as specified
+  in [DOCTRINE.md](DOCTRINE.md).
 
 ## Verify
 
@@ -117,6 +117,23 @@ The five generated unary commands are `start-session`, `append-audio`,
 mono PCM16 WAV file (or raw PCM on stdin with `-`), appends it in chunks,
 finishes the session and prints the final transcript and events. All output is
 labeled **SYNTHETIC**: the provider counts samples and does not recognize speech.
+
+`practice --export <path>` writes the finished transcript to a file: Markdown by
+default, or JSON with `--format json` (`--format` requires `--export`). The
+Markdown starts with `# Transcript`, followed by labelled metadata (target
+language, `started_at` as ISO-8601, duration, and the STT/LLM/TTS provider and
+model ids — all `synthetic` for now) and one web-compatible
+`- **<timestamp> — <Speaker>:** <text>` line per finalized segment. The JSON
+export carries the same metadata under `session` and one `events` entry per
+finalized segment with `at_ms`, `speaker`, `text` and `is_final`. A write failure
+exits non-zero; stdout is unchanged when `--export` is absent. For example:
+
+```sh
+cargo run -p glotcap-server --bin glotcap -- practice \
+  crates/glotcap-server/tests/fixtures/practice.wav --export transcript.md
+cargo run -p glotcap-server --bin glotcap -- practice \
+  crates/glotcap-server/tests/fixtures/practice.wav --export transcript.json --format json
+```
 
 The per-session audio budget is configurable with `GLOTCAP_MAX_SECONDS` (integer
 seconds, `1`–`3600`, default `60`): the `glotcap` binary applies `32000 * seconds`
