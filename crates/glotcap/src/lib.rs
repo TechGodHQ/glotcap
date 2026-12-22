@@ -2,6 +2,18 @@
 use serde::Serialize;
 use std::collections::VecDeque;
 
+/// Decoded `pcm_s16le_16000_mono` bytes retained per second of session audio.
+pub const BYTES_PER_SECOND: usize = 32_000;
+/// Default per-session audio budget, in seconds.
+pub const DEFAULT_MAX_SECONDS: u32 = 60;
+/// Hard upper bound for a configured per-session audio budget, in seconds.
+pub const MAX_SECONDS_CEILING: u32 = 3600;
+
+/// Byte budget for a whole number of seconds of 16 kHz mono PCM16 audio.
+pub const fn max_bytes_for_seconds(seconds: u32) -> usize {
+    BYTES_PER_SECOND * seconds as usize
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub replay: usize,
@@ -12,7 +24,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             replay: 64,
-            max_bytes: 32000 * 60,
+            max_bytes: max_bytes_for_seconds(DEFAULT_MAX_SECONDS),
             events: 128,
         }
     }

@@ -118,6 +118,17 @@ mono PCM16 WAV file (or raw PCM on stdin with `-`), appends it in chunks,
 finishes the session and prints the final transcript and events. All output is
 labeled **SYNTHETIC**: the provider counts samples and does not recognize speech.
 
+The per-session audio budget is configurable with `GLOTCAP_MAX_SECONDS` (integer
+seconds, `1`–`3600`, default `60`): the `glotcap` binary applies `32000 * seconds`
+as the session budget for every command, and rejects a non-integer, zero,
+negative or above-ceiling value with a clear message and non-zero exit before
+any session is created. The 3600-second ceiling keeps every retained queue and
+payload bounded, and the 3200-byte chunk cap is unchanged. For example:
+
+```sh
+GLOTCAP_MAX_SECONDS=120 cargo run -p glotcap-server --bin glotcap -- practice crates/glotcap-server/tests/fixtures/practice.wav
+```
+
 ## MCP over HTTP
 
 `cargo run --locked -p glotcap-server --bin glotcap-http` serves the committed

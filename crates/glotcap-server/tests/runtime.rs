@@ -52,6 +52,18 @@ async fn blocked_session() -> (AppState, Arc<SyntheticFactory>) {
     (state, factory)
 }
 
+#[test]
+#[should_panic]
+fn zero_max_bytes_is_rejected_before_any_session() {
+    let _ = AppState::new(
+        Config {
+            max_bytes: 0,
+            ..Config::default()
+        },
+        Arc::new(SyntheticFactory::default()),
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn concurrent_shutdown_callers_wait_for_verified_teardown() {
     let (state, factory) = blocked_session().await;

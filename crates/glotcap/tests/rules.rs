@@ -1,4 +1,34 @@
-use glotcap::{Limits, Session, Status};
+use glotcap::{Limits, Session, Status, max_bytes_for_seconds};
+#[test]
+fn default_budget_returns_duration_limit_past_sixty_seconds() {
+    let mut s = Session::new(Limits::default());
+    let mut sequence = 0u32;
+    // 600 chunks x 3200 bytes = the full 60-second default budget.
+    for _ in 0..600 {
+        s.append(sequence, vec![0u8; 3200]).unwrap();
+        sequence += 1;
+    }
+    assert_eq!(s.append(sequence, vec![0, 0]), Err("duration_limit"));
+}
+#[test]
+fn configured_budget_accepts_sixty_one_seconds_and_rejects_past_one_twenty() {
+    let mut s = Session::new(Limits {
+        max_bytes: max_bytes_for_seconds(120),
+        ..Limits::default()
+    });
+    let mut sequence = 0u32;
+    // 610 chunks x 3200 bytes = 61 seconds, accepted under the 120-second budget.
+    for _ in 0..610 {
+        s.append(sequence, vec![0u8; 3200]).unwrap();
+        sequence += 1;
+    }
+    // Fill the budget through 120 seconds; the next chunk still fails.
+    for _ in 610..1200 {
+        s.append(sequence, vec![0u8; 3200]).unwrap();
+        sequence += 1;
+    }
+    assert_eq!(s.append(sequence, vec![0, 0]), Err("duration_limit"));
+}
 #[test]
 fn sequence_receipts_and_bounded_replay() {
     let mut s = Session::new(Limits {
