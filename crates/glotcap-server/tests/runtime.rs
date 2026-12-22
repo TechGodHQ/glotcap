@@ -228,6 +228,65 @@ async fn drain_final_terminal_and_exact_replay() {
     s.shutdown().await;
 }
 #[tokio::test]
+async fn three_chunks_yield_three_distinct_immutable_finals_and_one_completed() {
+    let s = AppState::synthetic(Config::default());
+    let id = start(&s).await;
+    for sequence in 0..3 {
+        tool(
+            &s,
+            "append_audio",
+            json!({"session_id":id,"sequence":sequence,"data_base64":"AAA="}),
+        )
+        .await
+        .unwrap();
+    }
+    tool(&s, "finish_session", json!({"session_id":id}))
+        .await
+        .unwrap();
+    let v = terminal(&s, &id).await;
+    let events = v["events"].as_array().unwrap();
+    let finals: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "transcript_final")
+        .collect();
+    assert_eq!(finals.len(), 3);
+    assert_eq!(
+        finals
+            .iter()
+            .map(|event| event["segment_id"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(
+        finals
+            .iter()
+            .map(|event| event["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![
+            "SYNTHETIC samples=1",
+            "SYNTHETIC samples=2",
+            "SYNTHETIC final samples=3"
+        ]
+    );
+    assert!(finals.iter().all(|event| event["is_final"] == true));
+    assert_eq!(events.last().unwrap()["kind"], "completed");
+    for final_event in &finals {
+        let segment = final_event["segment_id"].as_u64().unwrap();
+        let position = events
+            .iter()
+            .position(|event| event["event_id"] == final_event["event_id"])
+            .unwrap();
+        assert!(
+            events[position + 1..]
+                .iter()
+                .all(|later| later["segment_id"].as_u64() != Some(segment)),
+            "final segment {segment} was reopened after its final"
+        );
+    }
+    assert_eq!(s.workers(), 0);
+    s.shutdown().await;
+}
+#[tokio::test]
 async fn lag_expiry_atomic_replay_live_and_disconnect_not_cancel() {
     let s = AppState::synthetic(Config {
         events: 3,
@@ -235,6 +294,7 @@ async fn lag_expiry_atomic_replay_live_and_disconnect_not_cancel() {
     });
     let id = start(&s).await;
     let mut observer = s.subscribe(&id, 0).unwrap();
+    let mut cursor = 0u32;
     for sequence in 0..6 {
         tool(
             &s,
@@ -243,12 +303,17 @@ async fn lag_expiry_atomic_replay_live_and_disconnect_not_cancel() {
         )
         .await
         .unwrap();
+        // Each processed chunk emits the prior segment's final plus this
+        // segment's partial (except the first), so the live cursor advances by
+        // two events per chunk after the first.
+        let target = if sequence == 0 { 1 } else { 2 * sequence + 1 };
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                if let Ok(page) =
-                    tool(&s, "read_events", json!({"session_id":id,"after":sequence})).await
-                    && page["next_cursor"].as_u64().unwrap() > sequence
-                {
+                let page = tool(&s, "read_events", json!({"session_id":id,"after":cursor}))
+                    .await
+                    .unwrap();
+                cursor = u32::try_from(page["next_cursor"].as_u64().unwrap()).unwrap();
+                if cursor >= target {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -259,19 +324,22 @@ async fn lag_expiry_atomic_replay_live_and_disconnect_not_cancel() {
     }
     assert_eq!(observer.next().await.unwrap().unwrap_err(), "observer_lag");
     assert_eq!(s.subscribe(&id, 0).err().unwrap(), "cursor_expired");
-    let v = tool(&s, "read_events", json!({"session_id":id,"after":3}))
-        .await
-        .unwrap();
+    let retained_after = cursor - 3;
+    let v = tool(
+        &s,
+        "read_events",
+        json!({"session_id":id,"after":retained_after}),
+    )
+    .await
+    .unwrap();
     assert_eq!(v["events"].as_array().unwrap().len(), 3);
-    let mut observer = s.subscribe(&id, 5).unwrap();
-    assert_eq!(observer.next().await.unwrap().unwrap()["event_id"], 6);
+    let mut observer = s.subscribe(&id, cursor).unwrap();
     tool(&s, "finish_session", json!({"session_id":id}))
         .await
         .unwrap();
-    assert_eq!(
-        observer.next().await.unwrap().unwrap()["kind"],
-        "transcript_final"
-    );
+    let final_event = observer.next().await.unwrap().unwrap();
+    assert_eq!(final_event["event_id"], cursor + 1);
+    assert_eq!(final_event["kind"], "transcript_final");
     assert_eq!(observer.next().await.unwrap().unwrap()["kind"], "completed");
     assert!(observer.next().await.is_none());
     let id2 = start(&s).await;

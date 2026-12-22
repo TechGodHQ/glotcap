@@ -65,6 +65,8 @@ pub struct Session {
     events: VecDeque<Event>,
     last_event: u32,
     revision: u32,
+    segment: u32,
+    segment_text: bool,
 }
 impl Session {
     pub fn new(limits: Limits) -> Self {
@@ -78,6 +80,8 @@ impl Session {
             events: VecDeque::new(),
             last_event: 0,
             revision: 0,
+            segment: 0,
+            segment_text: false,
         }
     }
     /// Returns the original receipt, not a new receipt at the current high watermark.
@@ -140,7 +144,7 @@ impl Session {
         self.events.push_back(Event {
             event_id: self.last_event,
             kind: kind.into(),
-            segment_id: text.as_ref().map(|_| 0),
+            segment_id: text.as_ref().map(|_| self.segment),
             revision: text.as_ref().map(|_| self.revision),
             text,
             is_final: final_text,
@@ -156,7 +160,27 @@ impl Session {
         if self.status.terminal() {
             return Err("late_callback");
         }
+        if !text.is_empty() {
+            self.segment_text = true;
+        }
         self.emit("transcript_partial", Some(text), false);
+        Ok(())
+    }
+    /// Emits the open segment's immutable final and advances to the next
+    /// segment. Session status and audio ingress are unchanged.
+    pub fn finalize(&mut self, text: String) -> Result<(), &'static str> {
+        if text.len() > 4096 {
+            return Err("transcript_limit");
+        }
+        if self.status.terminal() {
+            return Err("late_callback");
+        }
+        if text.is_empty() && !self.segment_text {
+            return Ok(());
+        }
+        self.emit("transcript_final", Some(text), true);
+        self.segment = self.segment.checked_add(1).ok_or("segment_limit")?;
+        self.segment_text = false;
         Ok(())
     }
     pub fn complete(&mut self, text: String) -> Result<(), &'static str> {
@@ -166,7 +190,9 @@ impl Session {
         if self.status != Status::Draining {
             return Err("late_callback");
         }
-        self.emit("transcript_final", Some(text), true);
+        if self.segment_text {
+            self.finalize(text)?;
+        }
         self.status = Status::Completed;
         self.emit("completed", None, false);
         Ok(())

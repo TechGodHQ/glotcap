@@ -235,12 +235,18 @@ fn practice_exports_web_compatible_markdown() {
         .lines()
         .filter(|line| line.starts_with("- **"))
         .collect();
-    assert_eq!(entries.len(), 1, "{markdown}");
+    assert_eq!(entries.len(), 2, "{markdown}");
     assert!(entries[0].contains(" — You:** "), "{}", entries[0]);
     assert!(
-        entries[0].contains("SYNTHETIC final samples="),
+        entries[0].contains("SYNTHETIC samples=1600"),
         "{}",
         entries[0]
+    );
+    assert!(entries[1].contains(" — You:** "), "{}", entries[1]);
+    assert!(
+        entries[1].contains("SYNTHETIC final samples=2000"),
+        "{}",
+        entries[1]
     );
 }
 
@@ -285,17 +291,24 @@ fn practice_exports_json_with_declared_keys_and_finalized_segments() {
         assert!(session.get(key).is_some(), "missing session.{key}: {raw}");
     }
     let events = value["events"].as_array().expect("events must be an array");
-    assert_eq!(events.len(), 1, "{raw}");
-    let event = &events[0];
-    assert!(event["at_ms"].is_u64(), "{raw}");
-    assert_eq!(event["speaker"], "user", "{raw}");
+    assert_eq!(events.len(), 2, "{raw}");
+    for event in events {
+        assert!(event["at_ms"].is_u64(), "{raw}");
+        assert_eq!(event["speaker"], "user", "{raw}");
+        assert_eq!(event["is_final"], true, "{raw}");
+    }
     assert!(
-        event["text"]
+        events[0]["text"]
             .as_str()
-            .is_some_and(|text| text.contains("SYNTHETIC final samples=")),
+            .is_some_and(|text| text.contains("SYNTHETIC samples=1600")),
         "{raw}"
     );
-    assert_eq!(event["is_final"], true, "{raw}");
+    assert!(
+        events[1]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("SYNTHETIC final samples=2000")),
+        "{raw}"
+    );
 }
 
 #[test]

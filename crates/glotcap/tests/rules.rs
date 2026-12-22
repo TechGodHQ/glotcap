@@ -91,3 +91,108 @@ fn cancel_is_idempotent_and_never_finalizes() {
     assert!(s.finish().is_err());
     assert!(s.partial("late".into()).is_err());
 }
+#[test]
+fn segments_advance_per_final_and_stay_stable_within_a_segment() {
+    let mut s = Session::new(Limits::default());
+    s.partial("one".into()).unwrap();
+    s.partial("one two".into()).unwrap();
+    let events = s.read(0, 10).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| event.segment_id == Some(0)));
+    assert!(events[0].revision.unwrap() < events[1].revision.unwrap());
+    s.finalize("one two".into()).unwrap();
+    let finals = s.read(2, 10).unwrap();
+    assert_eq!(finals.len(), 1);
+    assert_eq!(finals[0].kind, "transcript_final");
+    assert_eq!(finals[0].segment_id, Some(0));
+    assert!(finals[0].is_final);
+    s.partial("three".into()).unwrap();
+    let next = s.read(3, 10).unwrap();
+    assert_eq!(next[0].segment_id, Some(1));
+    assert!(!next[0].is_final);
+    s.finalize("three".into()).unwrap();
+    let later = s.read(4, 10).unwrap();
+    assert_eq!(later[0].segment_id, Some(1));
+    assert!(later[0].is_final);
+}
+#[test]
+fn finalized_segments_are_immutable_and_late_partials_start_a_new_segment() {
+    let mut s = Session::new(Limits::default());
+    s.partial("alpha".into()).unwrap();
+    s.finalize("alpha final".into()).unwrap();
+    let before = s.read(0, 10).unwrap();
+    assert_eq!(before[1].kind, "transcript_final");
+    assert_eq!(before[1].text.as_deref(), Some("alpha final"));
+    s.partial("beta".into()).unwrap();
+    let after = s.read(0, 10).unwrap();
+    assert_eq!(
+        after[1], before[1],
+        "a later partial must not rewrite a final"
+    );
+    assert_eq!(after[2].segment_id, Some(1));
+    assert!(!after[2].is_final);
+}
+#[test]
+fn three_utterances_yield_three_finals_and_one_completed() {
+    let mut s = Session::new(Limits::default());
+    for (index, text) in ["a", "b", "c"].into_iter().enumerate() {
+        s.partial(format!("{text} partial")).unwrap();
+        if index < 2 {
+            s.finalize(format!("{text} final")).unwrap();
+        }
+    }
+    s.finish().unwrap();
+    s.complete("c final".into()).unwrap();
+    assert_eq!(s.status, Status::Completed);
+    let events = s.read(0, 10).unwrap();
+    let finals: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "transcript_final")
+        .collect();
+    assert_eq!(finals.len(), 3);
+    assert_eq!(
+        finals
+            .iter()
+            .map(|event| event.segment_id.unwrap())
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(events.last().unwrap().kind, "completed");
+    assert_eq!(events.len(), 7);
+}
+#[test]
+fn complete_does_not_duplicate_an_already_finalized_segment() {
+    let mut s = Session::new(Limits::default());
+    s.partial("one".into()).unwrap();
+    s.finalize("one final".into()).unwrap();
+    s.finish().unwrap();
+    s.complete("ignored because no segment is open".into())
+        .unwrap();
+    let events = s.read(0, 10).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "transcript_final")
+            .count(),
+        1
+    );
+    assert_eq!(events.last().unwrap().kind, "completed");
+}
+#[test]
+fn finalize_and_partial_after_terminal_are_late_callbacks() {
+    let mut s = Session::new(Limits::default());
+    s.partial("open".into()).unwrap();
+    s.finish().unwrap();
+    s.complete("open final".into()).unwrap();
+    assert_eq!(s.finalize("late".into()), Err("late_callback"));
+    assert_eq!(s.partial("late".into()), Err("late_callback"));
+}
+#[test]
+fn cancel_never_fabricates_a_final_for_the_open_segment() {
+    let mut s = Session::new(Limits::default());
+    s.partial("open".into()).unwrap();
+    s.cancel().unwrap();
+    let events = s.read(0, 10).unwrap();
+    assert!(events.iter().all(|event| event.kind != "transcript_final"));
+    assert_eq!(events.last().unwrap().kind, "cancelled");
+}

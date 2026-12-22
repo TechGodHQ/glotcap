@@ -32,8 +32,13 @@ until a new host is constructed. No unbounded history or work queue exists.
 
 `finish_session` promptly returns `draining`, closes ingress, and allows every
 accepted chunk to be processed. The synthetic provider resource is dropped before
-final transcript + exactly one completed event are published atomically. Every
-transcript uses segment 0 with increasing revisions; final is immutable.
+the open segment's final transcript + exactly one completed event are published
+atomically. Transcripts are per-utterance segments: every text event carries the
+open segment id with increasing revisions, `finalize` publishes that segment's
+immutable final and opens the next segment without closing ingress, and
+completion finalizes only the segment still open. The synthetic worker finalizes
+the prior chunk when the next chunk is processed, so a multi-chunk input yields
+several distinguishable segments.
 
 `cancel_session` promptly acknowledges `cancelling` (or already `cancelled`).
 Terminal cancellation is asynchronous: observe `cancelled` via polling/observer

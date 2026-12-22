@@ -250,6 +250,10 @@ async fn worker(entry: Arc<Entry>, factory: Arc<SyntheticFactory>, workers: Arc<
     factory.live.fetch_add(1, Ordering::SeqCst);
     let guard = ProviderGuard(factory.clone());
     let mut samples = 0usize;
+    // The last partial emitted for the still-open synthetic utterance. The
+    // next accepted chunk finalizes it, so each chunk is one distinguishable
+    // segment while ingress stays Open.
+    let mut open_text: Option<String> = None;
     let outcome = loop {
         let action = {
             let mut inner = entry.inner.lock().expect("session lock poisoned");
@@ -273,10 +277,12 @@ async fn worker(entry: Arc<Entry>, factory: Arc<SyntheticFactory>, workers: Arc<
                 break Status::Failed;
             }
             samples += count;
-            inner
-                .domain
-                .partial(format!("SYNTHETIC samples={samples}"))
-                .expect("active callback");
+            if let Some(previous) = open_text.take() {
+                inner.domain.finalize(previous).expect("active callback");
+            }
+            let text = format!("SYNTHETIC samples={samples}");
+            inner.domain.partial(text.clone()).expect("active callback");
+            open_text = Some(text);
             publish(&entry, &inner);
         } else {
             entry.wake.notified().await;
