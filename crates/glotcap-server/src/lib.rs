@@ -1,6 +1,6 @@
 //! Bounded in-memory session runtime. Synthetic transcripts are NOT speech recognition.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use glotcap::{Limits, Session, Status};
+use glotcap::{DEFAULT_MAX_SECONDS, Limits, Session, Status, max_bytes_for_seconds};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -34,7 +34,7 @@ impl Default for Config {
             sessions: 64,
             events: 128,
             replay: 64,
-            max_bytes: 32000 * 60,
+            max_bytes: max_bytes_for_seconds(DEFAULT_MAX_SECONDS),
             observers: 16,
         }
     }
@@ -122,6 +122,7 @@ impl AppState {
                 && config.sessions > 0
                 && config.events >= 2
                 && config.replay > 0
+                && config.max_bytes > 0
                 && config.observers > 0
         );
         Self {

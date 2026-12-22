@@ -101,6 +101,98 @@ fn practice_drains_events_for_inputs_longer_than_the_retention_window() {
     assert!(stdout.contains("transcript_partial"), "stdout: {stdout}");
 }
 
+#[test]
+fn practice_accepts_sixty_one_seconds_with_a_120_second_budget() {
+    let path = std::env::temp_dir().join(format!(
+        "glotcap-practice-61s-budget-120-{}.wav",
+        std::process::id()
+    ));
+    write_pcm16_wav(&path, 61);
+    let output = Command::new(env!("CARGO_BIN_EXE_glotcap"))
+        .args(["practice", path.to_str().expect("temp path is UTF-8")])
+        .env("GLOTCAP_MAX_SECONDS", "120")
+        .output()
+        .expect("failed to run glotcap practice");
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"status\": \"completed\""),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("SYNTHETIC final samples=976000"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn practice_rejects_audio_past_the_default_budget_with_duration_limit() {
+    let path = std::env::temp_dir().join(format!(
+        "glotcap-practice-61s-default-{}.wav",
+        std::process::id()
+    ));
+    write_pcm16_wav(&path, 61);
+    let output = Command::new(env!("CARGO_BIN_EXE_glotcap"))
+        .args(["practice", path.to_str().expect("temp path is UTF-8")])
+        .output()
+        .expect("failed to run glotcap practice");
+    let _ = std::fs::remove_file(&path);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("duration_limit"), "stderr: {stderr}");
+}
+
+#[test]
+fn invalid_max_seconds_values_fail_fast_without_creating_a_session() {
+    for value in ["", "abc", "0", "-5", "3601", "1.5"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_glotcap"))
+            .args(["start-session", "--format", "pcm_s16le_16000_mono"])
+            .env("GLOTCAP_MAX_SECONDS", value)
+            .output()
+            .expect("failed to run glotcap start-session");
+        assert!(
+            !output.status.success(),
+            "value {value:?} unexpectedly succeeded"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("GLOTCAP_MAX_SECONDS"),
+            "value {value:?} stderr: {stderr}"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "value {value:?} produced stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn max_seconds_boundaries_are_accepted() {
+    for value in ["1", "3600"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_glotcap"))
+            .args(["start-session", "--format", "pcm_s16le_16000_mono"])
+            .env("GLOTCAP_MAX_SECONDS", value)
+            .output()
+            .expect("failed to run glotcap start-session");
+        assert!(
+            output.status.success(),
+            "value {value:?} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("\"session_id\""),
+            "value {value:?} stdout: {stdout}"
+        );
+    }
+}
+
 fn write_pcm16_wav(path: &std::path::Path, seconds: u32) {
     const SAMPLE_RATE: u32 = 16_000;
     let data_len = SAMPLE_RATE * seconds * 2;

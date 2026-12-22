@@ -11,6 +11,7 @@ mod generated;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Arg, ArgMatches, Command, FromArgMatches, Subcommand};
+use glotcap::{DEFAULT_MAX_SECONDS, MAX_SECONDS_CEILING, max_bytes_for_seconds};
 use glotcap_server::{AppState, Config, tool};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -19,7 +20,7 @@ use std::time::Duration;
 
 const FORMAT: &str = "pcm_s16le_16000_mono";
 const MAX_APPEND_BYTES: usize = 3200;
-const MAX_SESSION_BYTES: usize = 32_000 * 60;
+const MAX_SECONDS_ENV: &str = "GLOTCAP_MAX_SECONDS";
 
 fn main_command() -> Command {
     let command = Command::new("glotcap")
@@ -45,10 +46,21 @@ fn main_command() -> Command {
 #[tokio::main]
 async fn main() -> ExitCode {
     let matches = main_command().get_matches();
-    let state = AppState::synthetic(Config::default());
+    // Validate the configured budget before any session exists.
+    let budget = match session_budget() {
+        Ok(budget) => budget,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let state = AppState::synthetic(Config {
+        max_bytes: budget,
+        ..Config::default()
+    });
     let result = match matches.subcommand() {
         Some(("practice", sub_matches)) => match sub_matches.get_one::<String>("file") {
-            Some(file) => run_practice(&state, file).await,
+            Some(file) => run_practice(&state, file, budget).await,
             None => Err("practice requires a FILE argument".to_string()),
         },
         Some(_) => run_generated(&state, &matches).await,
@@ -73,6 +85,29 @@ async fn main() -> ExitCode {
     }
 }
 
+fn session_budget() -> Result<usize, String> {
+    let raw = match std::env::var(MAX_SECONDS_ENV) {
+        Ok(raw) => raw,
+        Err(std::env::VarError::NotPresent) => {
+            return Ok(max_bytes_for_seconds(DEFAULT_MAX_SECONDS));
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!("{MAX_SECONDS_ENV} must be valid UTF-8"));
+        }
+    };
+    let seconds: u32 = raw.parse().map_err(|_| {
+        format!(
+            "{MAX_SECONDS_ENV} must be an integer number of seconds in 1..={MAX_SECONDS_CEILING}, got {raw:?}"
+        )
+    })?;
+    if !(1..=MAX_SECONDS_CEILING).contains(&seconds) {
+        return Err(format!(
+            "{MAX_SECONDS_ENV} must be in 1..={MAX_SECONDS_CEILING} seconds, got {raw:?}"
+        ));
+    }
+    Ok(max_bytes_for_seconds(seconds))
+}
+
 async fn run_generated(state: &AppState, matches: &ArgMatches) -> Result<Value, String> {
     let command = generated::GeneratedCommand::from_arg_matches(matches)
         .map_err(|error| error.to_string())?;
@@ -81,8 +116,8 @@ async fn run_generated(state: &AppState, matches: &ArgMatches) -> Result<Value, 
         .map_err(|error| error.to_string())
 }
 
-async fn run_practice(state: &AppState, file: &str) -> Result<Value, String> {
-    let audio = load_audio(file)?;
+async fn run_practice(state: &AppState, file: &str, budget: usize) -> Result<Value, String> {
+    let audio = load_audio(file, budget)?;
     let started = tool(state, "start_session", json!({ "format": FORMAT }))
         .await
         .map_err(|error| format!("start_session failed: {error}"))?;
@@ -182,7 +217,7 @@ fn is_terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled")
 }
 
-fn load_audio(path: &str) -> Result<Vec<u8>, String> {
+fn load_audio(path: &str, budget: usize) -> Result<Vec<u8>, String> {
     if path == "-" {
         let mut raw = Vec::new();
         std::io::stdin()
@@ -194,10 +229,8 @@ fn load_audio(path: &str) -> Result<Vec<u8>, String> {
         if !raw.len().is_multiple_of(2) {
             return Err("raw PCM16 byte count is odd".to_string());
         }
-        if raw.len() > MAX_SESSION_BYTES {
-            return Err(format!(
-                "raw PCM exceeds the {MAX_SESSION_BYTES}-byte session limit"
-            ));
+        if raw.len() > budget {
+            return Err(format!("raw PCM exceeds the {budget}-byte session budget"));
         }
         return Ok(raw);
     }
@@ -207,8 +240,10 @@ fn load_audio(path: &str) -> Result<Vec<u8>, String> {
         .metadata()
         .map_err(|error| format!("failed to inspect {path}: {error}"))?
         .len();
-    if length > (MAX_SESSION_BYTES + 1_000_000) as u64 {
-        return Err(format!("{path} is too large for one bounded session"));
+    if length > (budget + 1_000_000) as u64 {
+        return Err(format!(
+            "{path} is too large for one bounded session ({budget} audio bytes)"
+        ));
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
@@ -267,11 +302,6 @@ fn parse_wav(bytes: &[u8]) -> Result<Vec<u8>, String> {
     }
     if !data.len().is_multiple_of(2) {
         return Err("WAV data is not aligned to PCM16 samples".to_string());
-    }
-    if data.len() > MAX_SESSION_BYTES {
-        return Err(format!(
-            "WAV audio exceeds the {MAX_SESSION_BYTES}-byte session limit"
-        ));
     }
     Ok(data.to_vec())
 }
