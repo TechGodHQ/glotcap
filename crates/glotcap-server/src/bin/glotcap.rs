@@ -10,11 +10,13 @@
 mod generated;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use clap::{Arg, ArgMatches, Command, FromArgMatches, Subcommand};
+use clap::{Arg, ArgAction, ArgMatches, Command, FromArgMatches, Subcommand};
 use glotcap::{BYTES_PER_SECOND, DEFAULT_MAX_SECONDS, MAX_SECONDS_CEILING, max_bytes_for_seconds};
+use glotcap_server::capture::{self, CaptureSource, MicrophoneSource};
 use glotcap_server::{AppState, Config, tool};
 use serde_json::{Value, json};
 use std::fs;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -27,6 +29,35 @@ const BYTES_PER_MILLISECOND: u64 = BYTES_PER_SECOND as u64 / 1000;
 const DEFAULT_EXPORT_FORMAT: &str = "markdown";
 const SYNTHETIC: &str = "synthetic";
 
+/// A completed practice command. `Cancelled` is the SIGINT path: the normal
+/// JSON result is still printed, but the process exits 130.
+#[derive(Debug)]
+enum PracticeOutcome {
+    Finished(Value),
+    Cancelled(Value),
+}
+
+impl PracticeOutcome {
+    fn value(&self) -> &Value {
+        match self {
+            Self::Finished(value) | Self::Cancelled(value) => value,
+        }
+    }
+
+    fn exit_code(&self) -> u8 {
+        match self {
+            Self::Finished(_) => 0,
+            Self::Cancelled(_) => 130,
+        }
+    }
+}
+
+async fn control_c() -> Result<(), String> {
+    tokio::signal::ctrl_c()
+        .await
+        .map_err(|error| format!("failed to listen for SIGINT: {error}"))
+}
+
 fn main_command() -> Command {
     let command = Command::new("glotcap")
         .version(env!("CARGO_PKG_VERSION"))
@@ -37,13 +68,23 @@ fn main_command() -> Command {
     command.subcommand(
         Command::new("practice")
             .about(
-                "Run a 16 kHz mono PCM16 WAV file (or raw PCM on stdin with '-') through a SYNTHETIC session",
+                "Run a 16 kHz mono PCM16 WAV file, stdin or the default microphone through a SYNTHETIC session",
             )
             .arg(
                 Arg::new("file")
                     .value_name("FILE")
-                    .required(true)
+                    .required_unless_present("mic")
+                    .conflicts_with("mic")
                     .help("WAV file path, or '-' for raw PCM on stdin"),
+            )
+            .arg(
+                Arg::new("mic")
+                    .long("mic")
+                    .action(ArgAction::SetTrue)
+                    .conflicts_with("file")
+                    .help(
+                        "Capture from the default microphone at 16 kHz mono PCM16; SIGINT cancels the session and exits 130",
+                    ),
             )
             .arg(
                 Arg::new("export")
@@ -80,24 +121,47 @@ async fn main() -> ExitCode {
         Some(("practice", sub_matches)) => {
             let export = sub_matches.get_one::<String>("export");
             let format = sub_matches.get_one::<String>("format");
+            let export_format = format.map_or(DEFAULT_EXPORT_FORMAT, String::as_str);
             if export.is_none() && format.is_some() {
                 Err("--format requires --export".to_string())
+            } else if sub_matches.get_flag("mic") {
+                match MicrophoneSource::open_default() {
+                    Ok(source) => {
+                        run_practice_mic(
+                            &state,
+                            Box::new(source),
+                            export.map(String::as_str),
+                            export_format,
+                            control_c(),
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
             } else if let Some(file) = sub_matches.get_one::<String>("file") {
-                let format = format.map_or(DEFAULT_EXPORT_FORMAT, String::as_str);
-                run_practice(&state, file, budget, export.map(String::as_str), format).await
+                run_practice(
+                    &state,
+                    file,
+                    budget,
+                    export.map(String::as_str),
+                    export_format,
+                )
+                .await
             } else {
-                Err("practice requires a FILE argument".to_string())
+                Err("practice requires --mic or a FILE argument".to_string())
             }
         }
-        Some(_) => run_generated(&state, &matches).await,
+        Some(_) => run_generated(&state, &matches)
+            .await
+            .map(PracticeOutcome::Finished),
         None => Err("no command supplied".to_string()),
     };
     state.shutdown().await;
     match result {
-        Ok(value) => match serde_json::to_string_pretty(&value) {
+        Ok(outcome) => match serde_json::to_string_pretty(outcome.value()) {
             Ok(text) => {
                 println!("{text}");
-                ExitCode::SUCCESS
+                ExitCode::from(outcome.exit_code())
             }
             Err(error) => {
                 eprintln!("error: failed to render result: {error}");
@@ -154,7 +218,7 @@ async fn run_practice(
     budget: usize,
     export: Option<&str>,
     export_format: &str,
-) -> Result<Value, String> {
+) -> Result<PracticeOutcome, String> {
     let audio = load_audio(file, budget)?;
     let started_at = SystemTime::now();
     let started = tool(state, "start_session", json!({ "format": FORMAT }))
@@ -229,13 +293,184 @@ async fn run_practice(
         write_export(path, export_format, started_at, duration_ms, &events)?;
     }
     let event_values: Vec<Value> = events.into_iter().map(|event| event.value).collect();
-    Ok(json!({
+    Ok(PracticeOutcome::Finished(json!({
         "mode": "SYNTHETIC",
         "session_id": session_id,
         "status": status,
         "transcript": transcript,
         "events": event_values,
-    }))
+    })))
+}
+
+async fn run_practice_mic<F>(
+    state: &AppState,
+    source: Box<dyn CaptureSource>,
+    export: Option<&str>,
+    export_format: &str,
+    interrupt: F,
+) -> Result<PracticeOutcome, String>
+where
+    F: Future<Output = Result<(), String>>,
+{
+    let started_at = SystemTime::now();
+    let started = tool(state, "start_session", json!({ "format": FORMAT }))
+        .await
+        .map_err(|error| format!("start_session failed: {error}"))?;
+    let session_id = started["session_id"]
+        .as_str()
+        .ok_or("start_session returned no session_id")?
+        .to_string();
+    let mut capture = capture::start(source);
+    let mut after: u32 = 0;
+    let mut appended_bytes: u64 = 0;
+    let mut events: Vec<TimedEvent> = Vec::new();
+    let mut sequence: u32 = 0;
+    let mut cancelled = false;
+    tokio::pin!(interrupt);
+    loop {
+        tokio::select! {
+            signal = &mut interrupt => {
+                signal?;
+                cancelled = true;
+                break;
+            }
+            chunk = capture.next() => {
+                match chunk {
+                    Some(Ok(chunk)) => {
+                        if chunk.is_empty() || !chunk.len().is_multiple_of(2) {
+                            return Err("captured audio is not aligned to PCM16 samples".to_string());
+                        }
+                        let encoded = STANDARD.encode(&chunk);
+                        append_with_retry(
+                            sequence,
+                            session_id.clone(),
+                            encoded,
+                            |session_id, payload| async move {
+                                tool(state, "append_audio", json!({
+                                    "session_id": session_id,
+                                    "sequence": sequence,
+                                    "data_base64": payload,
+                                }))
+                                .await
+                            },
+                        )
+                        .await?;
+                        appended_bytes = appended_bytes.saturating_add(chunk.len() as u64);
+                        let at_ms = appended_bytes / BYTES_PER_MILLISECOND;
+                        read_page(state, &session_id, &mut after, at_ms, &mut events).await?;
+                        sequence = sequence.checked_add(1).ok_or("sequence overflow")?;
+                    }
+                    Some(Err(error)) => {
+                        return Err(format!("microphone capture failed: {error}"));
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    capture.stop();
+    // Closing the receiver lets a driver blocked on a full channel exit now.
+    drop(capture);
+    if cancelled {
+        match tool(state, "cancel_session", json!({ "session_id": session_id })).await {
+            Ok(_) | Err("terminal_conflict") => {}
+            Err(error) => return Err(format!("cancel_session failed: {error}")),
+        }
+        let status =
+            drain_to_terminal(state, &session_id, &mut after, appended_bytes, &mut events).await?;
+        if status != "cancelled" {
+            return Err(format!(
+                "interrupted session ended with status {status:?}, expected cancelled"
+            ));
+        }
+        let transcript = last_transcript(&events);
+        let event_values: Vec<Value> = events.into_iter().map(|event| event.value).collect();
+        // A cancelled run must never write an export file.
+        return Ok(PracticeOutcome::Cancelled(json!({
+            "mode": "SYNTHETIC",
+            "session_id": session_id,
+            "status": status,
+            "transcript": transcript,
+            "events": event_values,
+        })));
+    }
+    let finished = tool(state, "finish_session", json!({ "session_id": session_id }))
+        .await
+        .map_err(|error| format!("finish_session failed: {error}"))?;
+    let initial = finished["status"]
+        .as_str()
+        .unwrap_or("draining")
+        .to_string();
+    let status = if is_terminal(&initial) {
+        initial
+    } else {
+        drain_to_terminal(state, &session_id, &mut after, appended_bytes, &mut events).await?
+    };
+    let transcript = last_transcript(&events);
+    let duration_ms = appended_bytes / BYTES_PER_MILLISECOND;
+    if let Some(path) = export {
+        write_export(path, export_format, started_at, duration_ms, &events)?;
+    }
+    let event_values: Vec<Value> = events.into_iter().map(|event| event.value).collect();
+    Ok(PracticeOutcome::Finished(json!({
+        "mode": "SYNTHETIC",
+        "session_id": session_id,
+        "status": status,
+        "transcript": transcript,
+        "events": event_values,
+    })))
+}
+
+async fn append_with_retry<F, Fut>(
+    sequence: u32,
+    session_id: String,
+    encoded: String,
+    mut attempt: F,
+) -> Result<(), String>
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: Future<Output = Result<Value, &'static str>>,
+{
+    loop {
+        match attempt(session_id.clone(), encoded.clone()).await {
+            Ok(_) => return Ok(()),
+            Err("backpressure") => tokio::time::sleep(Duration::from_millis(5)).await,
+            Err(error) => {
+                return Err(format!(
+                    "append_audio failed at sequence {sequence}: {error}"
+                ));
+            }
+        }
+    }
+}
+
+async fn drain_to_terminal(
+    state: &AppState,
+    session_id: &str,
+    after: &mut u32,
+    appended_bytes: u64,
+    events: &mut Vec<TimedEvent>,
+) -> Result<String, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let at_ms = appended_bytes / BYTES_PER_MILLISECOND;
+        let status = read_page(state, session_id, after, at_ms, events).await?;
+        if is_terminal(&status) {
+            return Ok(status);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("timed out waiting for the session to reach a terminal state".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn last_transcript(events: &[TimedEvent]) -> Option<String> {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| event.value["text"].as_str())
+        .map(str::to_string)
 }
 
 async fn read_page(
@@ -595,5 +830,134 @@ mod tests {
             "{markdown}"
         );
         assert!(markdown.contains("duration: 10.000s"), "{markdown}");
+    }
+
+    #[tokio::test]
+    async fn backpressure_is_retried_and_the_chunk_is_not_dropped() {
+        use std::cell::{Cell, RefCell};
+
+        let attempts = Cell::new(0_u32);
+        let delivered = RefCell::new(String::new());
+        let result = append_with_retry(
+            7,
+            "session".to_string(),
+            "cGF5bG9hZA==".to_string(),
+            |session_id, payload| {
+                attempts.set(attempts.get() + 1);
+                delivered.replace(payload.clone());
+                let attempt = attempts.get();
+                async move {
+                    if attempt < 3 {
+                        Err("backpressure")
+                    } else {
+                        Ok(json!({ "session_id": session_id, "next_sequence": 1 }))
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(result.is_ok(), "unexpected error: {result:?}");
+        assert_eq!(attempts.get(), 3, "the retried chunk was dropped");
+        assert_eq!(
+            *delivered.borrow(),
+            "cGF5bG9hZA==",
+            "the retried chunk changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn scripted_capture_is_appended_in_100_ms_chunks_and_completes() {
+        use glotcap_server::capture::{CHUNK_BYTES, ScriptedSource};
+
+        let state = AppState::synthetic(Config::default());
+        let chunks = vec![vec![1_u8; CHUNK_BYTES]; 3];
+        let outcome = run_practice_mic(
+            &state,
+            Box::new(ScriptedSource::new(chunks)),
+            None,
+            "markdown",
+            std::future::pending::<Result<(), String>>(),
+        )
+        .await
+        .expect("scripted capture should complete");
+        state.shutdown().await;
+        assert_eq!(state.workers(), 0);
+        let PracticeOutcome::Finished(value) = outcome else {
+            panic!("scripted capture should finish, not cancel");
+        };
+        assert_eq!(value["status"], "completed");
+        let events = value["events"].as_array().expect("events array");
+        // Three accepted 3200-byte chunks (sequences 0, 1, 2) produce three
+        // finalized synthetic segments: 4800 samples in total. A duplicate,
+        // skipped or shrinking sequence would be rejected by the session core.
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["is_final"] == true)
+                .count(),
+            3
+        );
+        assert!(
+            serde_json::to_string(&value)
+                .expect("value serializes")
+                .contains("SYNTHETIC final samples=4800"),
+            "{value}"
+        );
+    }
+
+    #[tokio::test]
+    async fn simulated_interrupt_cancels_the_session_and_exits_130() {
+        use glotcap_server::capture::{CHUNK_BYTES, ScriptedSource};
+
+        let state = AppState::synthetic(Config::default());
+        let export =
+            std::env::temp_dir().join(format!("glotcap-mic-cancel-{}.md", std::process::id()));
+        let _ = std::fs::remove_file(&export);
+        let chunks = vec![vec![0_u8; CHUNK_BYTES]; 40];
+        let outcome = run_practice_mic(
+            &state,
+            Box::new(ScriptedSource::new(chunks).with_delay(Duration::from_millis(25))),
+            Some(export.to_str().expect("temp path is UTF-8")),
+            "markdown",
+            async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                Ok(())
+            },
+        )
+        .await
+        .expect("interrupt must still print the normal JSON result");
+        let PracticeOutcome::Cancelled(value) = outcome else {
+            panic!("expected the cancelled outcome");
+        };
+        assert_eq!(value["status"], "cancelled");
+        assert_eq!(PracticeOutcome::Cancelled(json!({})).exit_code(), 130);
+        assert!(
+            !export.exists(),
+            "a cancelled run must not write an export file"
+        );
+        state.shutdown().await;
+        assert_eq!(state.workers(), 0, "capture workers must join");
+    }
+
+    #[tokio::test]
+    async fn no_device_capture_error_is_reported_without_a_panic() {
+        use glotcap_server::capture::{CaptureError, ScriptedSource};
+
+        let state = AppState::synthetic(Config::default());
+        let error = run_practice_mic(
+            &state,
+            Box::new(ScriptedSource::failing_after(
+                Vec::new(),
+                CaptureError::NoInputDevice("no microphone".to_string()),
+            )),
+            None,
+            "markdown",
+            std::future::pending::<Result<(), String>>(),
+        )
+        .await
+        .expect_err("a device failure must be an error");
+        state.shutdown().await;
+        assert!(error.contains("no input device"), "{error}");
+        assert_eq!(state.workers(), 0);
     }
 }

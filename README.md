@@ -78,10 +78,12 @@ milestone.
   sequencing and exact retries, bounded replay/event retention, transcript revisions,
   explicit cancellation/failure, observers, verified shutdown), the committed
   Hydra-generated operation definitions and projections under `api/` and `generated/`,
-  a synthetic `glotcap` CLI that runs one practice session end to end, and
-  Markdown + JSON transcript export for study-material generation.
+  a synthetic `glotcap` CLI that runs one practice session end to end, Markdown + JSON
+  transcript export for study-material generation, and local microphone capture for
+  `practice --mic` (captured audio still transcribes only through the synthetic sample
+  counter).
 - Planned for this milestone: real speech-to-text, LLM and text-to-speech provider
-  seams; microphone capture; and audio playback. Behavior rules remain as specified
+  seams; and audio playback. Behavior rules remain as specified
   in [DOCTRINE.md](DOCTRINE.md).
 
 ## Verify
@@ -138,6 +140,22 @@ cargo run -p glotcap-server --bin glotcap -- practice \
   crates/glotcap-server/tests/fixtures/practice.wav --export transcript.md
 cargo run -p glotcap-server --bin glotcap -- practice \
   crates/glotcap-server/tests/fixtures/practice.wav --export transcript.json --format json
+```
+
+`practice --mic` captures from the default input device instead of reading a file or
+stdin. It requests exactly 16 kHz, mono PCM16 and never resamples or falls back to a
+different format: a device that cannot open at that configuration fails with one clear
+error naming the device and at least one configuration it does support. `--mic` and a
+`FILE` argument are mutually exclusive, and `practice` still requires one of them.
+Captured audio is appended in the same 3200-byte (100 ms) chunks as the file flow, so
+the session rules are unchanged. Ctrl-C during capture cancels the live session, prints
+the normal JSON result with `"status": "cancelled"` and exits with code 130; a cancelled
+run never writes an `--export` file. All output remains **SYNTHETIC**: this slice
+captures audio but does not recognize speech, call a provider or play anything.
+
+```sh
+cargo run -p glotcap-server --bin glotcap -- practice --mic
+cargo run -p glotcap-server --bin glotcap -- practice --mic --export transcript.md
 ```
 
 The per-session audio budget is configurable with `GLOTCAP_MAX_SECONDS` (integer
