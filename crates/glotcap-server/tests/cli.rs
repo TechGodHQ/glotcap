@@ -363,6 +363,46 @@ fn practice_stdout_is_unchanged_without_export() {
     assert!(!stdout.contains("# Transcript"), "{stdout}");
 }
 
+#[test]
+fn practice_mic_with_a_file_is_a_usage_error() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glotcap"))
+        .args(["practice", &fixture("practice.wav"), "--mic"])
+        .output()
+        .expect("failed to run glotcap practice --mic with a FILE");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "expected a clap usage error, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--mic"), "stderr: {stderr}");
+}
+
+#[test]
+fn practice_mic_without_an_audio_device_fails_with_a_documented_error() {
+    // A machine with a real capture device would start recording, so this
+    // subprocess check only runs where the container/CI has no /dev/snd.
+    if std::path::Path::new("/dev/snd").exists() {
+        return;
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_glotcap"))
+        .args(["practice", "--mic"])
+        .output()
+        .expect("failed to run glotcap practice --mic");
+    assert!(!output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no input device") || stderr.contains("does not support"),
+        "stderr: {stderr}"
+    );
+}
+
 fn write_pcm16_wav(path: &std::path::Path, seconds: u32) {
     const SAMPLE_RATE: u32 = 16_000;
     let data_len = SAMPLE_RATE * seconds * 2;

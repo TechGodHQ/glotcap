@@ -1,4 +1,5 @@
 //! Bounded in-memory session runtime. Synthetic transcripts are NOT speech recognition.
+pub mod capture;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use glotcap::{DEFAULT_MAX_SECONDS, Limits, Session, Status, max_bytes_for_seconds};
 use serde_json::{Value, json};
